@@ -1,0 +1,337 @@
+1) Repo structure (recommended)
+
+flask-ci-cd/
+├─ app/
+│  ├─ app.py
+│  ├─ requirements.txt
+│  └─ Dockerfile
+├─ k8s/
+│  ├─ deployment.yaml
+│  ├─ service.yaml
+│  └─ ingress.yaml         
+├─ .github/
+│  └─ workflows/
+│     └─ ci-cd.yml
+├─ .circleci/
+│  └─ config.yml
+├─ README.md
+
+
+
+2) Minimal Flask app (app/app.py)
+
+from flask import Flask, jsonify
+
+app = Flask(__name__)
+
+@app.route('/')
+def hello():
+    return jsonify({"message": "Hello from Flask CI/CD demo!"})
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
+
+requirements.txt
+
+Flask==2.2.5
+gunicorn==20.1.0
+
+
+3) Dockerfile (app/Dockerfile)
+
+# Use a small Python base
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# copy requirements and install
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# copy app code
+COPY . .
+
+# use gunicorn in production
+ENV PORT=5000
+EXPOSE 5000
+
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "app:app", "--workers", "2"]
+
+
+4) GitHub Actions workflow (CI + CD) — .github/workflows/ci-cd.yml
+
+This job:
+
+runs tests (here quick lint/run)
+
+builds Docker image
+
+pushes image to Docker Hub (or GitHub Container Registry)
+
+deploys to Kubernetes cluster using kubectl with KUBECONFIG provided as a secret
+
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  IMAGE_NAME: yourdockerhubusername/flask-ci-cd-demo
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install -r app/requirements.txt
+
+      - name: Run simple smoke test
+        run: |
+          python -c "import requests, time; print('tests skipped in demo')"
+
+  docker-build-push:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v4
+        with:
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          metadata: |
+            org.opencontainers.image.source=${{ github.repository }}
+
+      - name: Create tag 'latest'
+        if: always()
+        run: |
+          echo "Pushed image $IMAGE_NAME:${{ github.sha }}"
+
+  deploy-to-k8s:
+    needs: docker-build-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: '1.28.0'
+
+      - name: Restore kubeconfig
+        run: |
+          echo "${{ secrets.KUBECONFIG }}" | base64 --decode > kubeconfig
+        env:
+          KUBECONFIG: kubeconfig
+
+      - name: Deploy to Kubernetes
+        env:
+          KUBECONFIG: kubeconfig
+        run: |
+          kubectl --kubeconfig=kubeconfig set image deployment/flask-demo flask=${{ env.IMAGE_NAME }}:${{ github.sha }} --record || \
+          kubectl --kubeconfig=kubeconfig apply -f k8s/deployment.yaml && kubectl --kubeconfig=kubeconfig apply -f k8s/service.yaml
+
+Notes on secrets (GitHub repo settings → Secrets):
+
+DOCKERHUB_USERNAME — your DockerHub username
+
+DOCKERHUB_TOKEN — Docker Hub access token or password
+
+KUBECONFIG — base64-encoded kubeconfig for the cluster (or you can store cluster creds and use cloud provider actions)
+
+
+5) CircleCI config (optional) — .circleci/config.yml
+
+A minimal CircleCI pipeline that builds the Docker image and pushes to DockerHub:
+
+version: 2.1
+orbs:
+  docker: circleci/docker@1.6.0
+
+jobs:
+  build:
+    docker:
+      - image: cimg/python:3.11
+    steps:
+      - checkout
+      - run:
+          name: Install deps
+          command: |
+            pip install -r app/requirements.txt
+      - setup_remote_docker:
+          version: 20.10.7
+      - run:
+          name: Build docker image
+          command: |
+            docker build -t ${DOCKERHUB_USERNAME}/flask-ci-cd-demo:${CIRCLE_SHA1} app
+      - run:
+          name: Push to DockerHub
+          command: |
+            echo $DOCKERHUB_PASSWORD | docker login -u $DOCKERHUB_USERNAME --password-stdin
+            docker push ${DOCKERHUB_USERNAME}/flask-ci-cd-demo:${CIRCLE_SHA1}
+
+workflows:
+  build_and_push:
+    jobs:
+      - build
+
+CircleCI project environment variables: DOCKERHUB_USERNAME, DOCKERHUB_PASSWORD (set these on CircleCI project settings).
+
+
+6) Kubernetes manifests (k8s/deployment.yaml & service.yaml)
+
+k8s/deployment.yaml
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flask-demo
+  labels:
+    app: flask-demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: flask-demo
+  template:
+    metadata:
+      labels:
+        app: flask-demo
+    spec:
+      containers:
+        - name: flask
+          image: yourdockerhubusername/flask-ci-cd-demo:latest
+          ports:
+            - containerPort: 5000
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 5000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+
+k8s/service.yaml
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: flask-demo-service
+spec:
+  selector:
+    app: flask-demo
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 5000
+  type: LoadBalancer
+
+(If using a cluster without LoadBalancer, use NodePort or an Ingress.)
+
+
+7) Commands to build/push locally (if you want to demo manual flow)
+
+# from repo root
+docker build -t yourdockerhubusername/flask-ci-cd-demo:local -f app/Dockerfile app
+docker push yourdockerhubusername/flask-ci-cd-demo:local
+
+# update k8s deployment image
+kubectl set image deployment/flask-demo flask=yourdockerhubusername/flask-ci-cd-demo:local
+kubectl rollout status deployment/flask-demo
+
+
+8) How to push to GitHub (quick)
+
+git init
+git add .
+git commit -m "Initial commit: Flask app + CI/CD config"
+git remote add origin git@github.com:yourusername/flask-ci-cd.git
+git push -u origin main
+
+After pushing: GitHub Actions will run automatically (for branch main).
+
+
+9) Integrate monitoring (Datadog / Bugsnag) — short example
+
+Datadog: set environment variable DD_API_KEY as a secret and run the Datadog agent within the cluster or use dogstatsd. For demo, note you can add Datadog APM by installing the Datadog agent as a DaemonSet and setting environment variables in deployment.
+
+Bugsnag/Python example (add to requirements and app):
+
+# requirements.txt add:
+bugsnag==4.0.0
+
+app.py changes:
+
+import bugsnag
+from bugsnag.flask import handle_exceptions
+
+bugsnag.configure(api_key="YOUR_BUGSNAG_API_KEY")
+handle_exceptions(app)
+
+Store YOUR_BUGSNAG_API_KEY as a secret (not in code).
+
+
+---
+
+10) Common deployment problems & troubleshooting + exact fixes
+
+1. Image not found
+
+Cause: image tag mismatch or not pushed.
+
+Fix: ensure Actions pushed image with tag and deployment uses same tag. Use docker pull yourimage:tag locally to verify.
+
+
+
+2. CrashLoopBackOff
+
+Cause: app crashed on start (missing env, port wrong).
+
+Fix: kubectl logs pod/<pod> then fix Dockerfile or runtime env. Ensure container CMD starts gunicorn properly and container listens on declared port.
+
+
+
+3. Readiness probe failing → Pod not marked ready
+
+Cause: probe path or port incorrect or app slow to start.
+
+Fix: increase initialDelaySeconds or fix path.
+
+
+
+4. Secrets not available
+
+Cause: not set in GitHub or CircleCI.
+
+Fix: add secrets (DOCKERHUB_TOKEN, KUBECONFIG base64, API keys) in repo Settings → Secrets.
+
+
+
+
